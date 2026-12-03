@@ -16,10 +16,14 @@ from rir_netdata.config import Config
 from rir_netdata.fetch import Fetched, fetch, make_client
 from rir_netdata.sources import Tick, aspa, delegated, riswhois, rpki
 
-# A loader appends one downloaded file to its table(s), reporting progress through the Tick, and
-# returns one (meta.source, source serial, rows loaded) per table it filled.
+# A loader appends one downloaded file to its table(s), reporting progress through the Tick and
+# anything the run should flag through Warn, and returns one (meta.source, source serial, rows
+# loaded) per table it filled.
 Loaded = tuple[str, str | None, int]
-Loader = Callable[[sqlite3.Connection, Path, Tick], list[Loaded]]
+Warn = Callable[[str], None]
+Loader = Callable[[sqlite3.Connection, Path, Tick, Warn], list[Loaded]]
+
+SHOW_DUPLICATES = 10  # list at most this many dropped resources in a warning
 
 
 class Source(StrEnum):
@@ -40,14 +44,23 @@ class Job:
 
 
 def _load_delegated(name: str) -> Loader:
-    def load(conn: sqlite3.Connection, path: Path, tick: Tick) -> list[Loaded]:
-        pre, n = delegated.load(conn, path, tick)
+    def load(conn: sqlite3.Connection, path: Path, tick: Tick, warn: Warn) -> list[Loaded]:
+        pre, n, dups = delegated.load(conn, path, tick)
+        if dups:
+            shown = ", ".join(
+                f"{d.type} {d.block} ({d.lines} lines)" for d in dups[:SHOW_DUPLICATES]
+            )
+            more = f" and {len(dups) - SHOW_DUPLICATES} more" if len(dups) > SHOW_DUPLICATES else ""
+            warn(
+                f"{name}: dropped {len(dups)} resource(s) listed more than once, "
+                f"all lines of each: {shown}{more}"
+            )
         return [(name, pre.serial, n)]
 
     return load
 
 
-def _load_rpki(conn: sqlite3.Connection, path: Path, tick: Tick) -> list[Loaded]:
+def _load_rpki(conn: sqlite3.Connection, path: Path, tick: Tick, warn: Warn) -> list[Loaded]:
     """One Routinator export feeds roadata (ROAs) and aspadata/aspa_providers (ASPAs)."""
     data = rpki.read(path)
     serial = rpki.serial(data)
@@ -57,7 +70,7 @@ def _load_rpki(conn: sqlite3.Connection, path: Path, tick: Tick) -> list[Loaded]
 
 
 def _load_riswhois(name: str) -> Loader:
-    return lambda conn, path, tick: [(name, None, riswhois.load(conn, path, tick))]
+    return lambda conn, path, tick, warn: [(name, None, riswhois.load(conn, path, tick))]
 
 
 def plan(cfg: Config, source: Source, rirs: list[str]) -> list[Job]:
@@ -138,6 +151,9 @@ def _build(
     for table in tables:
         db.create_table(conn, table)
 
+    def warn(message: str) -> None:
+        console.print(f"[yellow]warning:[/] {message}")
+
     meta = []
     with progress.rows(console) as bars:
         for job, got in zip(jobs, fetched, strict=True):
@@ -145,7 +161,7 @@ def _build(
             if len(job.tables) > 1:  # say what one file feeds, e.g. rpki → roadata, aspadata
                 label += f" → {', '.join(job.tables)}"
             with progress.task(bars, label, progress.count_lines(got.path)) as tick:
-                loaded = job.load(conn, got.path, tick)
+                loaded = job.load(conn, got.path, tick, warn)
             meta += [
                 db.MetaRow(
                     source,
