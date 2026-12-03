@@ -2,6 +2,7 @@
 
 import csv
 import sqlite3
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,6 +15,9 @@ SRC_COLS = ("rir", "cc", "type", "block", "length", "date", "status", "orgid")
 OUT_COLS = (*SRC_COLS, "istart", "iend", "prefix", "equiv")
 ENCODING = {"encoding": "utf-8", "errors": "replace"}
 
+# Above this share of a file's record lines, duplicates mean a broken file, not a one-off slip.
+MAX_DUPLICATE_SHARE = 0.01
+
 
 class ReconcileError(ValueError):
     """Loaded record counts don't match the file's own summary lines (e.g. truncated download)."""
@@ -24,6 +28,15 @@ class Preamble:
     registry: str
     serial: str
     summary: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Duplicate:
+    """A resource (``type``, ``block``) listed on more than one record line; all are dropped."""
+
+    type: str
+    block: str
+    lines: int
 
 
 def _is_comment(row: list[str]) -> bool:
@@ -60,6 +73,14 @@ def read_preamble(path: Path) -> Preamble:
     return Preamble(registry=header[1], serial=header[2], summary=summary)
 
 
+def find_duplicates(path: Path) -> tuple[list[Duplicate], int]:
+    """Resources listed more than once, in file order, and the number of record lines."""
+    with path.open(newline="", **ENCODING) as fh:
+        keys = Counter(tuple(r[2:4]) for r in csv.reader(fh, delimiter="|") if _is_record(r))
+    dups = [Duplicate(t, b, n) for (t, b), n in keys.items() if n > 1]
+    return dups, keys.total()
+
+
 def _derive(row) -> tuple:
     res = from_delegated(row.type, row.block, int(row.length))
     return (*row, res.istart, res.iend, res.prefix, res.equiv)
@@ -76,15 +97,37 @@ def table(path: Path) -> petl.Table:
     )
 
 
-def load(conn: sqlite3.Connection, path: Path, tick: Tick | None = None) -> tuple[Preamble, int]:
-    """Append one RIR's file to ``numres``; return its preamble and the number of rows loaded."""
+def load(
+    conn: sqlite3.Connection, path: Path, tick: Tick | None = None
+) -> tuple[Preamble, int, list[Duplicate]]:
+    """Append one RIR's file to ``numres``; return its preamble, the number of rows loaded and
+    the duplicated resources that were dropped.
+
+    Every line of a duplicated resource is dropped, since there's no telling which one is right.
+    The summary lines must then account for each duplicated resource once; any other mismatch
+    (a truncated download, say) fails, and so do duplicates above ``MAX_DUPLICATE_SHARE``.
+    """
     pre = read_preamble(path)
-    petl.appenddb(ticking(table(path), tick), conn, "numres", commit=False)
+    dups, records = find_duplicates(path)
+    dup_lines = sum(d.lines for d in dups)
+    if dup_lines > MAX_DUPLICATE_SHARE * records:
+        raise ReconcileError(
+            f"{pre.registry}: {dup_lines:,} of {records:,} record lines list a resource more "
+            f"than once (over {MAX_DUPLICATE_SHARE:.0%})"
+        )
+    rows = table(path)
+    if dups:
+        dropped = {(d.type, d.block) for d in dups}
+        rows = rows.select(lambda r: (r.type, r.block) not in dropped)
+    petl.appenddb(ticking(rows, tick), conn, "numres", commit=False)
     counts = dict(
         conn.execute(
             "SELECT type, count(*) FROM numres WHERE rir = ? GROUP BY type", (pre.registry,)
         ).fetchall()
     )
-    if pre.summary and counts != pre.summary:
-        raise ReconcileError(f"{pre.registry}: loaded {counts}, file summary says {pre.summary}")
-    return pre, sum(counts.values())
+    if pre.summary and Counter(counts) + Counter(d.type for d in dups) != Counter(pre.summary):
+        also = f" (+ {len(dups)} duplicated resources dropped)" if dups else ""
+        raise ReconcileError(
+            f"{pre.registry}: loaded {counts}{also}, file summary says {pre.summary}"
+        )
+    return pre, sum(counts.values()), dups

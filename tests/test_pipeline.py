@@ -6,6 +6,7 @@ from conftest import built_db as _db
 from conftest import run_get as _get
 
 from rir_netdata import config
+from rir_netdata.sources import delegated
 
 
 def test_delegated_run_builds_db(serve, tmp_path):
@@ -110,6 +111,26 @@ def test_full_run_loads_and_enriches_aspas(serve, tmp_path):
         assert pairs.fetchall() == [(278,), (676,)]
         indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         assert "aspa_providers_provider" in indexes
+
+
+def test_duplicate_delegation_dropped_with_warning(serve, tmp_path, monkeypatch):
+    monkeypatch.setattr(delegated, "MAX_DUPLICATE_SHARE", 0.1)  # the fixture is only 25 lines
+    afrinic = (FIXTURES / "delegated-afrinic.txt").read_text()
+    serve.routes[config.DEFAULT_DELEGATED["afrinic"]] = (
+        afrinic + "afrinic|ZZ|asn|1228|1||reserved|\n"
+    ).encode()
+    result = _get()
+    assert result.exit_code == 0, result.output
+    assert "warning: delegated-afrinic: dropped 1 resource(s) listed more than once" in " ".join(
+        result.output.split()
+    )
+    assert "asn 1228 (2 lines)" in result.output
+    with sqlite3.connect(_db(tmp_path)) as conn:
+        assert conn.execute("SELECT count(*) FROM numres WHERE istart = 1228").fetchone() == (0,)
+        meta = dict(conn.execute("SELECT source, row_count FROM meta").fetchall())
+        assert meta["delegated-afrinic"] == 23
+        cc = conn.execute("SELECT asid_cc FROM aspadata WHERE asid = 1228").fetchone()
+        assert cc == ("ZZ",)  # no delegation left to take the country from
 
 
 def test_rpki_only_run_skips_enrichment(serve, tmp_path):

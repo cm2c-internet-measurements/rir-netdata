@@ -40,8 +40,9 @@ def test_preamble_skips_leading_comments():
 
 @pytest.mark.parametrize("rir", RIRS)
 def test_every_rir_loads_and_reconciles(conn, rir):
-    pre, n = delegated.load(conn, _fixture(rir))
+    pre, n, dups = delegated.load(conn, _fixture(rir))
     assert n == sum(pre.summary.values())
+    assert dups == []
     rows = _rows(conn)
     assert {r["rir"] for r in rows} == {rir}
     assert not [r for r in rows if r["block"] == "*" or r["status"] == "summary"]
@@ -111,6 +112,52 @@ def test_truncated_file_fails_reconcile(conn, tmp_path):
     truncated.write_text("\n".join(lines[:-3]) + "\n")
     with pytest.raises(delegated.ReconcileError):
         delegated.load(conn, truncated)
+
+
+# AFRINIC's 20261203 file: AS328908 both allocated and reserved, counted once in the summary.
+CONFLICT = "afrinic|ZZ|asn|1228|1||reserved|\n"
+
+
+def _with_lines(tmp_path, extra: str, rir: str = "afrinic") -> Path:
+    f = tmp_path / f"delegated-{rir}.txt"
+    f.write_text(_fixture(rir).read_text() + extra)
+    return f
+
+
+def test_duplicate_resource_dropped_entirely(conn, tmp_path, monkeypatch):
+    monkeypatch.setattr(delegated, "MAX_DUPLICATE_SHARE", 0.1)  # the fixture is only 25 lines
+    pre, n, dups = delegated.load(conn, _with_lines(tmp_path, CONFLICT))
+    assert dups == [delegated.Duplicate("asn", "1228", 2)]
+    assert n == sum(pre.summary.values()) - 1
+    assert _rows(conn, "type = 'asn' AND block = '1228'") == []
+    assert len(_rows(conn, "type = 'asn' AND block = '1229'")) == 1
+
+
+def test_duplicate_found_across_types_by_start(tmp_path):
+    f = _with_lines(tmp_path, "afrinic|ZZ|ipv4|1228|1||reserved|\n" + CONFLICT + CONFLICT)
+    dups, records = delegated.find_duplicates(f)
+    assert dups == [delegated.Duplicate("asn", "1228", 3)]  # ipv4 "1228" is another resource
+    assert records == 27
+
+
+def test_duplicates_above_threshold_fail(conn, tmp_path):
+    with pytest.raises(delegated.ReconcileError, match=r"2 of 25 record lines .*\(over 1%\)"):
+        delegated.load(conn, _with_lines(tmp_path, CONFLICT))
+
+
+def test_duplicate_does_not_excuse_other_mismatches(conn, tmp_path, monkeypatch):
+    monkeypatch.setattr(delegated, "MAX_DUPLICATE_SHARE", 0.1)
+    extra = CONFLICT + "afrinic|ZZ|asn|99999|1||available|\n"  # not in the summary
+    with pytest.raises(delegated.ReconcileError, match="1 duplicated resources dropped"):
+        delegated.load(conn, _with_lines(tmp_path, extra))
+
+
+def test_duplicate_counted_twice_in_summary_fails(conn, tmp_path, monkeypatch):
+    monkeypatch.setattr(delegated, "MAX_DUPLICATE_SHARE", 0.1)
+    f = _with_lines(tmp_path, CONFLICT)
+    f.write_text(f.read_text().replace("afrinic|*|asn|*|6|summary", "afrinic|*|asn|*|7|summary"))
+    with pytest.raises(delegated.ReconcileError):
+        delegated.load(conn, f)
 
 
 def test_missing_header_rejected(tmp_path):

@@ -49,6 +49,8 @@ Only the `latest` snapshot of each source is supported. A run is "today's view o
   - **ipv4:** `istart` = integer value of `start`; `iend = istart + value - 1`; `prefix` = CIDR (`a.b.c.d/n`) when the block is CIDR-aligned (count is a power of two and start is aligned to it), otherwise the inclusive range string `a.b.c.d-e.f.g.h`; `equiv` = size in /24 equivalents (§5.6).
   - **ipv6:** `istart`/`iend` = network/last address **shifted right 64 bits** (units of /64); `prefix` = `start/value`; `equiv` = size in /32 equivalents (§5.6).
   - **asn:** `istart` = first ASN; `iend = istart + value - 1` (**inclusive**); `prefix` = literal `'na/asn'`; `equiv` = `value`.
+- **Summary check:** after loading a file, the rows loaded per `type` must match the file's own summary lines, or the run fails and no db is written. This catches truncated or corrupted downloads.
+- **Duplicate records (since 2.2.2, issue #29):** a resource (same `type` and `start`) listed on more than one record line is a registry error, and there's no telling which line is right, so **every line for it is dropped** from `numres` and the run prints a warning naming the RIR and each dropped resource. Its ROAs and ASPAs then get `'ZZ'` country codes in that day's file (§4.4). The summary check then expects each duplicated resource to have been counted once in the summary (AFRINIC 20261203: AS328908 listed as both `allocated` and `reserved`, 4,351 ASN lines against a summary of 4,350); any other mismatch still fails. If duplicate lines are more than **1%** of a file's record lines, the file is treated as broken and the run fails.
 
 ### 4.2 Routinator JSON → `roadata` (JSON since 2.2, issue #18)
 
@@ -274,6 +276,7 @@ CREATE INDEX aspa_providers_provider ON aspa_providers (provider);
 16. Exports to Parquet, CSV, JSON Lines, DuckDB and `.db.gz` (since 2.1, §5.7) are new. Legacy only produced the SQLite file.
 17. `roadata` comes from Routinator's JSON instead of its CSV (since 2.2, §4.2), with identical rows. The `meta` row for it is named `rpki-roas` instead of `rpki` (2.0–2.1), and its `source_serial` is filled in. `meta` is new in v2, so legacy scripts aren't affected.
 18. The `aspadata` and `aspa_providers` tables (since 2.2, §4.6, §5.8) are new. Legacy had no ASPA data.
+19. Delegated files are checked against their own summary lines, and resources listed more than once are dropped with a warning (§4.1, since 2.2.2 for the duplicates). Legacy imported every line unchecked, duplicates included.
 
 ## 8. Open questions
 
